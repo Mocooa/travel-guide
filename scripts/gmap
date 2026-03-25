@@ -1,0 +1,461 @@
+#!/usr/bin/env zsh
+# gmap - Google Maps Places 快捷查询工具
+# Usage:
+#   gmap cafe                     # 附近咖啡店（精选5家）
+#   gmap restaurant 800           # 800m内餐厅
+#   gmap detail "Graph Coffee"    # 单店深度信息
+#   gmap search "泰南菜"          # 文字搜索
+#   gmap types                    # 列出支持的类型
+
+set -eo pipefail
+
+API_KEY="${GMAP_API_KEY:-}"
+if [[ -z "$API_KEY" ]]; then
+  echo "❌ 未设置 GMAP_API_KEY 环境变量"
+  echo "请在 shell 配置文件中添加: export GMAP_API_KEY=\"your-google-maps-api-key\""
+  exit 1
+fi
+DEFAULT_LAT="7.8864367"
+DEFAULT_LNG="98.3871604"
+DEFAULT_RADIUS=500
+LANG="zh-CN"
+
+# 类型映射
+typeset -A TYPE_MAP
+TYPE_MAP=(
+  cafe cafe  coffee cafe  咖啡 cafe
+  restaurant restaurant  餐厅 restaurant  吃饭 restaurant
+  bar bar  酒吧 bar
+  hotel hotel  酒店 hotel
+  attraction tourist_attraction  景点 tourist_attraction
+  museum museum  博物馆 museum
+  temple buddhist_temple  寺庙 buddhist_temple
+  shop shopping_mall  购物 shopping_mall
+  pharmacy pharmacy  药店 pharmacy
+  spa spa  按摩 spa  massage spa
+  market market  超市 supermarket  supermarket supermarket
+  atm atm  bank bank  银行 bank
+  hospital hospital  医院 hospital
+  laundry laundry  洗衣 laundry
+  gas gas_station  parking parking
+  convenience convenience_store  便利店 convenience_store
+  bakery bakery  面包 bakery
+)
+
+show_help() {
+  cat <<'EOF'
+gmap - Google Maps 附近搜索工具
+
+用法:
+  gmap <类型> [半径m] [纬度,经度]     # 附近搜索（精选5家，含评论摘要）
+  gmap detail "店名"                  # 单店深度（完整评论+营业时间+电话）
+  gmap search "关键词" [纬度,经度]    # 文字搜索
+  gmap here <纬度,经度> [地点名]      # 更新默认位置
+  gmap types                          # 列出支持的类型
+
+类型 (中英文均可):
+  cafe/咖啡  restaurant/餐厅  bar/酒吧  hotel/酒店
+  attraction/景点  museum/博物馆  temple/寺庙  spa/按摩
+  shop/购物  supermarket/超市  convenience/便利店
+  pharmacy/药店  hospital/医院  bank/银行  laundry/洗衣
+  bakery/面包  market  atm  parking  gas
+
+示例:
+  gmap cafe                    # 500m内咖啡店
+  gmap 餐厅 800                # 800m内餐厅
+  gmap detail "Raya Restaurant"  # Raya 详情
+  gmap search "best pad thai phuket"
+EOF
+}
+
+show_types() {
+  echo "支持的类型："
+  printf "  %-15s → %s\n" "cafe/咖啡/coffee" "咖啡店"
+  printf "  %-15s → %s\n" "restaurant/餐厅" "餐厅"
+  printf "  %-15s → %s\n" "bar/酒吧" "酒吧"
+  printf "  %-15s → %s\n" "hotel/酒店" "住宿"
+  printf "  %-15s → %s\n" "attraction/景点" "旅游景点"
+  printf "  %-15s → %s\n" "museum/博物馆" "博物馆"
+  printf "  %-15s → %s\n" "temple/寺庙" "佛寺/神庙"
+  printf "  %-15s → %s\n" "spa/按摩/massage" "SPA/按摩"
+  printf "  %-15s → %s\n" "shop/购物" "商场"
+  printf "  %-15s → %s\n" "supermarket/超市" "超市"
+  printf "  %-15s → %s\n" "convenience/便利店" "便利店"
+  printf "  %-15s → %s\n" "pharmacy/药店" "药店"
+  printf "  %-15s → %s\n" "hospital/医院" "医院"
+  printf "  %-15s → %s\n" "bank/银行" "银行"
+  printf "  %-15s → %s\n" "bakery/面包" "面包店"
+  printf "  %-15s → %s\n" "laundry/洗衣" "洗衣店"
+  printf "  %-15s → %s\n" "market" "市场"
+  printf "  %-15s → %s\n" "atm" "ATM"
+  printf "  %-15s → %s\n" "parking" "停车场"
+  printf "  %-15s → %s\n" "gas" "加油站"
+}
+
+# 持久化位置配置
+CONFIG_FILE="$HOME/.config/gmap/location"
+load_location() {
+  if [[ -f "$CONFIG_FILE" ]]; then
+    source "$CONFIG_FILE"
+    DEFAULT_LAT="${GMAP_LAT:-$DEFAULT_LAT}"
+    DEFAULT_LNG="${GMAP_LNG:-$DEFAULT_LNG}"
+  fi
+}
+
+save_location() {
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  cat > "$CONFIG_FILE" <<LOCEOF
+GMAP_LAT="$1"
+GMAP_LNG="$2"
+GMAP_NAME="$3"
+LOCEOF
+  echo "✅ 默认位置已更新: $3 ($1, $2)"
+}
+
+load_location
+
+parse_latlng() {
+  local input="$1"
+  LAT=$(echo "$input" | cut -d',' -f1)
+  LNG=$(echo "$input" | cut -d',' -f2)
+}
+
+FIELDS_BRIEF="places.displayName,places.rating,places.userRatingCount,places.formattedAddress,places.primaryType,places.currentOpeningHours.openNow,places.priceLevel,places.googleMapsUri,places.reviews,places.editorialSummary"
+FIELDS_DETAIL="places.displayName,places.rating,places.userRatingCount,places.formattedAddress,places.primaryType,places.primaryTypeDisplayName,places.currentOpeningHours,places.priceLevel,places.googleMapsUri,places.reviews,places.editorialSummary,places.nationalPhoneNumber,places.websiteUri,places.dineIn,places.takeout,places.delivery,places.reservable"
+
+# ══════════════════════════════════════════════════
+# 列表模式（精选5家，每家带评论精华摘要）
+# ══════════════════════════════════════════════════
+RENDER_LIST='
+import json, sys, textwrap
+
+data = json.load(sys.stdin)
+places = data.get("places", [])
+if not places:
+    err = data.get("error", {}).get("message", "无结果")
+    print(f"  ❌ {err}")
+    sys.exit(0)
+
+# 按评分*log(评论数)排序，取前5
+import math
+def score(p):
+    r = p.get("rating", 0) or 0
+    c = p.get("userRatingCount", 0) or 0
+    return r * math.log(max(c, 1) + 1)
+places.sort(key=score, reverse=True)
+places = places[:5]
+
+W = 70
+SEP = chr(9473) * W  # ━ line
+price_map = {"PRICE_LEVEL_FREE": "免费", "PRICE_LEVEL_INEXPENSIVE": "💰", "PRICE_LEVEL_MODERATE": "💰💰", "PRICE_LEVEL_EXPENSIVE": "💰💰💰", "PRICE_LEVEL_VERY_EXPENSIVE": "💰💰💰💰"}
+
+print(f"  📍 精选 {len(places)} 家\n")
+for i, p in enumerate(places, 1):
+    name = p.get("displayName", {}).get("text", "?")
+    rating = p.get("rating", "-")
+    count = p.get("userRatingCount", 0)
+    addr = p.get("formattedAddress", "").split(",")[0].strip()
+    price = price_map.get(p.get("priceLevel", ""), "")
+    is_open = p.get("currentOpeningHours", {}).get("openNow")
+    status = "🟢营业中" if is_open == True else ("🔴已关门" if is_open == False else "")
+    url = p.get("googleMapsUri", "")
+
+    # ── 标题行 ──
+    print(f"  {SEP}")
+    stars = f"⭐{rating}({count}评)" if rating != "-" else ""
+    print(f"  {i}. {name}  {stars}  {price}")
+    print(f"     📍 {addr}  {status}")
+
+    # ── 编辑摘要 ──
+    summary = p.get("editorialSummary", {}).get("text", "")
+    if summary:
+        for line in textwrap.wrap(summary, W - 5):
+            print(f"     {line}")
+
+    # ── 评论精华：提取所有评论文本，分析关键词 ──
+    reviews = p.get("reviews", [])
+    if reviews:
+        # 收集所有评论
+        all_texts = []
+        good_quotes = []
+        bad_quotes = []
+        for r in reviews:
+            txt = r.get("text", {}).get("text", "").replace("\n", " ").strip()
+            star = r.get("rating", 5)
+            if not txt:
+                continue
+            all_texts.append(txt)
+            if star >= 4 and len(txt) > 20:
+                good_quotes.append(txt)
+            elif star <= 3 and len(txt) > 10:
+                bad_quotes.append(txt)
+
+        # 好评精选（最长的2条好评，更有信息量）
+        if good_quotes:
+            good_quotes.sort(key=len, reverse=True)
+            print(f"     👍 好评:")
+            for q in good_quotes[:2]:
+                display = q[:120] + ("…" if len(q) > 120 else "")
+                for line in textwrap.wrap(display, W - 8):
+                    print(f"        {line}")
+
+        # 差评/注意事项
+        if bad_quotes:
+            print(f"     ⚠️  注意:")
+            for q in bad_quotes[:1]:
+                display = q[:120] + ("…" if len(q) > 120 else "")
+                for line in textwrap.wrap(display, W - 8):
+                    print(f"        {line}")
+
+    if url:
+        print(f"     🔗 {url}")
+    print()
+
+print(f"  {SEP}")
+print(f"  tip: gmap detail \"店名\" 查看完整信息")
+'
+
+search_nearby() {
+  local types="$1"
+  local radius="${2:-$DEFAULT_RADIUS}"
+  local lat="${3:-$DEFAULT_LAT}"
+  local lng="${4:-$DEFAULT_LNG}"
+
+  curl -s -X POST "https://places.googleapis.com/v1/places:searchNearby" \
+    -H "Content-Type: application/json" \
+    -H "X-Goog-Api-Key: $API_KEY" \
+    -H "X-Goog-FieldMask: $FIELDS_BRIEF" \
+    -d "{
+      \"includedTypes\": [\"$types\"],
+      \"locationRestriction\": {
+        \"circle\": {
+          \"center\": {\"latitude\": $lat, \"longitude\": $lng},
+          \"radius\": $radius
+        }
+      },
+      \"languageCode\": \"$LANG\",
+      \"maxResultCount\": 10
+    }" | python3 -c "$RENDER_LIST"
+}
+
+# ══════════════════════════════════════════════════
+# 文字搜索（列表模式）
+# ══════════════════════════════════════════════════
+text_search() {
+  local query="$1"
+  local lat="${2:-$DEFAULT_LAT}"
+  local lng="${3:-$DEFAULT_LNG}"
+
+  curl -s -X POST "https://places.googleapis.com/v1/places:searchText" \
+    -H "Content-Type: application/json" \
+    -H "X-Goog-Api-Key: $API_KEY" \
+    -H "X-Goog-FieldMask: $FIELDS_BRIEF" \
+    -d "{
+      \"textQuery\": \"$query\",
+      \"locationBias\": {
+        \"circle\": {
+          \"center\": {\"latitude\": $lat, \"longitude\": $lng},
+          \"radius\": 2000
+        }
+      },
+      \"languageCode\": \"$LANG\",
+      \"maxResultCount\": 10
+    }" | python3 -c "$RENDER_LIST"
+}
+
+# ══════════════════════════════════════════════════
+# 详情模式（单店深度信息）
+# ══════════════════════════════════════════════════
+detail_search() {
+  local query="$1"
+  local lat="${2:-$DEFAULT_LAT}"
+  local lng="${3:-$DEFAULT_LNG}"
+
+  curl -s -X POST "https://places.googleapis.com/v1/places:searchText" \
+    -H "Content-Type: application/json" \
+    -H "X-Goog-Api-Key: $API_KEY" \
+    -H "X-Goog-FieldMask: $FIELDS_DETAIL" \
+    -d "{
+      \"textQuery\": \"$query\",
+      \"locationBias\": {
+        \"circle\": {
+          \"center\": {\"latitude\": $lat, \"longitude\": $lng},
+          \"radius\": 5000
+        }
+      },
+      \"languageCode\": \"$LANG\",
+      \"maxResultCount\": 1
+    }" | python3 -c "
+import json, sys, textwrap
+
+data = json.load(sys.stdin)
+places = data.get('places', [])
+if not places:
+    err = data.get('error', {}).get('message', '未找到: $query')
+    print(f'  ❌ {err}')
+    sys.exit(0)
+
+p = places[0]
+W = 70
+sep = chr(9473) * W
+price_map = {'PRICE_LEVEL_FREE': '免费', 'PRICE_LEVEL_INEXPENSIVE': '💰 便宜', 'PRICE_LEVEL_MODERATE': '💰💰 中等', 'PRICE_LEVEL_EXPENSIVE': '💰💰💰 偏贵', 'PRICE_LEVEL_VERY_EXPENSIVE': '💰💰💰💰 很贵'}
+
+name = p.get('displayName', {}).get('text', '?')
+rating = p.get('rating', '-')
+count = p.get('userRatingCount', 0)
+addr = p.get('formattedAddress', '')
+price = price_map.get(p.get('priceLevel', ''), '')
+ptype = p.get('primaryTypeDisplayName', {}).get('text', p.get('primaryType', ''))
+phone = p.get('nationalPhoneNumber', '')
+website = p.get('websiteUri', '')
+url = p.get('googleMapsUri', '')
+is_open = p.get('currentOpeningHours', {}).get('openNow')
+status = '🟢 营业中' if is_open == True else ('🔴 已关门' if is_open == False else '')
+
+# 服务特性
+services = []
+if p.get('dineIn'): services.append('堂食')
+if p.get('takeout'): services.append('外带')
+if p.get('delivery'): services.append('外卖')
+if p.get('reservable'): services.append('可预约')
+
+print(f'  {sep}')
+print(f'  📌 {name}')
+print(f'  {sep}')
+print()
+
+# 基本信息
+print(f'  ⭐ 评分: {rating}/5 ({count} 条评价)')
+if ptype: print(f'  🏷️  类型: {ptype}')
+if price: print(f'  💰 价位: {price}')
+print(f'  📍 地址: {addr}')
+if status: print(f'  🕐 状态: {status}')
+if phone: print(f'  📞 电话: {phone}')
+if website: print(f'  🌐 网站: {website}')
+if services: print(f'  🍽️  服务: {\" · \".join(services)}')
+if url: print(f'  🔗 地图: {url}')
+
+# 营业时间
+hours = p.get('currentOpeningHours', {}).get('weekdayDescriptions', [])
+if hours:
+    print(f'\n  🕐 营业时间:')
+    for h in hours:
+        print(f'     {h}')
+
+# 编辑摘要
+summary = p.get('editorialSummary', {}).get('text', '')
+if summary:
+    print(f'\n  📝 简介:')
+    for line in textwrap.wrap(summary, W - 5):
+        print(f'     {line}')
+
+# 评论分析
+reviews = p.get('reviews', [])
+if reviews:
+    good = [r for r in reviews if r.get('rating', 5) >= 4]
+    bad = [r for r in reviews if r.get('rating', 5) <= 3]
+
+    # 评分分布
+    dist = {}
+    for r in reviews:
+        s = r.get('rating', 5)
+        dist[s] = dist.get(s, 0) + 1
+    print(f'\n  📊 评分分布 (最近 {len(reviews)} 条):')
+    for s in [5,4,3,2,1]:
+        c = dist.get(s, 0)
+        bar = '█' * c
+        if c > 0:
+            print(f'     {s}★ {bar} {c}')
+
+    # 完整好评
+    if good:
+        print(f'\n  👍 好评 ({len(good)} 条):')
+        for j, r in enumerate(good, 1):
+            txt = r.get('text', {}).get('text', '').strip()
+            star = r.get('rating', 5)
+            time = r.get('relativePublishTimeDescription', '')
+            author = r.get('authorAttribution', {}).get('displayName', '')
+            if not txt: continue
+            print(f'\n     [{j}] {\"★\" * star}  {author}  {time}')
+            # 完整显示，但限制在200字
+            display = txt.replace(chr(10), ' ')
+            if len(display) > 200:
+                display = display[:200] + '…'
+            for line in textwrap.wrap(display, W - 8):
+                print(f'         {line}')
+
+    # 完整差评/注意
+    if bad:
+        print(f'\n  ⚠️  差评/注意 ({len(bad)} 条):')
+        for j, r in enumerate(bad, 1):
+            txt = r.get('text', {}).get('text', '').strip()
+            star = r.get('rating', 5)
+            time = r.get('relativePublishTimeDescription', '')
+            author = r.get('authorAttribution', {}).get('displayName', '')
+            if not txt: continue
+            print(f'\n     [{j}] {\"★\" * star}  {author}  {time}')
+            display = txt.replace(chr(10), ' ')
+            if len(display) > 200:
+                display = display[:200] + '…'
+            for line in textwrap.wrap(display, W - 8):
+                print(f'         {line}')
+
+print(f'\n  {sep}')
+"
+}
+
+# ══════════════════════════════════════════════════
+# 主入口
+# ══════════════════════════════════════════════════
+case "${1:-}" in
+  -h|--help|help|"")
+    show_help
+    ;;
+  types)
+    show_types
+    ;;
+  here)
+    if [[ -z "${2:-}" ]]; then
+      echo "用法: gmap here <纬度,经度> [地点名]"
+      echo "示例: gmap here 7.8864,98.3872 \"Beanstay Hostel\""
+      exit 1
+    fi
+    parse_latlng "$2"
+    save_location "$LAT" "$LNG" "${3:-自定义位置}"
+    ;;
+  detail)
+    if [[ -z "${2:-}" ]]; then
+      echo "用法: gmap detail \"店名\""
+      exit 1
+    fi
+    if [[ -n "${3:-}" ]]; then
+      parse_latlng "$3"
+      detail_search "$2" "$LAT" "$LNG"
+    else
+      detail_search "$2"
+    fi
+    ;;
+  search)
+    if [[ -z "${2:-}" ]]; then
+      echo "用法: gmap search \"关键词\""
+      exit 1
+    fi
+    if [[ -n "${3:-}" ]]; then
+      parse_latlng "$3"
+      text_search "$2" "$LAT" "$LNG"
+    else
+      text_search "$2"
+    fi
+    ;;
+  *)
+    type_input="$1"
+    api_type="${TYPE_MAP[$type_input]:-${type_input}}"
+    radius="${2:-$DEFAULT_RADIUS}"
+    if [[ -n "${3:-}" ]]; then
+      parse_latlng "$3"
+      search_nearby "$api_type" "$radius" "$LAT" "$LNG"
+    else
+      search_nearby "$api_type" "$radius"
+    fi
+    ;;
+esac
